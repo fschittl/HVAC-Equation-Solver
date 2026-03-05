@@ -9,7 +9,7 @@ import numpy as np
 from scipy.optimize import fsolve
 from typing import List, Set, Dict, Tuple, Optional, Any, Union
 from dataclasses import dataclass, field
-from numpy import exp, log, log10, sqrt, pi
+from numpy import exp, log, log10, sqrt, pi, sign
 from numpy import sinh, cosh, tanh
 
 # Versuche Einheiten-Modul zu laden für unit-basierte Startwerte
@@ -212,7 +212,8 @@ def create_equation_function(equations: List[str], variables: List[str],
             'asin': asin, 'acos': acos, 'atan': atan,
             'sinh': sinh, 'cosh': cosh, 'tanh': tanh,
             'exp': exp, 'log': log, 'log10': log10,
-            'sqrt': sqrt, 'abs': np.abs, 'pi': pi
+            'sqrt': sqrt, 'abs': np.abs, 'pi': pi,
+            'sign': sign
         })
 
         # Füge Thermodynamik-Funktionen hinzu
@@ -551,7 +552,8 @@ def create_equation_function_with_sweep(
             'asin': asin, 'acos': acos, 'atan': atan,
             'sinh': sinh, 'cosh': cosh, 'tanh': tanh,
             'exp': exp, 'log': log, 'log10': log10,
-            'sqrt': sqrt, 'abs': np.abs, 'pi': pi
+            'sqrt': sqrt, 'abs': np.abs, 'pi': pi,
+            'sign': sign
         })
 
         # Füge Thermodynamik-Funktionen hinzu
@@ -588,7 +590,7 @@ def _get_eval_context():
         'sinh': sinh, 'cosh': cosh, 'tanh': tanh,
         'exp': exp, 'log': log, 'log10': log10,
         'sqrt': sqrt, 'abs': np.abs, 'pi': pi,
-        'max': max, 'min': min
+        'max': max, 'min': min, 'sign': sign
     }
     if THERMO_AVAILABLE:
         context.update(THERMO_FUNCTIONS)

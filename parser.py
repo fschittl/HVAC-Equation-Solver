@@ -4,9 +4,11 @@ EES-ähnlicher Gleichungsparser
 Unterstützte Syntax:
 - Gleichungen: x + y = 10
 - Zuweisungen: T1 = 300
-- Vektoren: T = 0:10:100 (start:step:end) oder T = 0:100 (start:end, step=1)
+- Vektoren: T = 0:10:100 (start:step:end) oder T = 0:100 (start:end, step=1) oder T = [20, 23, 31, 40, 15]
 - Operatoren: +, -, *, /, ^ (Potenz)
-- Funktionen: sin, cos, tan, exp, ln, log10, sqrt, abs, max, min
+- Schleifen: DUPLICATE i = 1; N ... END (expandiert Array-Indizes var[i] -> var_1..var_N)
+- Einzelelemente: k_v[1] = 10e3, V_dot[3] = 14 m^3/h (direkter Zugriff auf Vektor-Element)
+- Funktionen: sin, cos, tan, exp, ln, log10, sqrt, abs, max, min, sign
 - Thermodynamik: enthalpy(water, T=100, p=1), density(R134a, T=25, x=1)
 - Kommentare: "..." oder {...}
 """
@@ -29,7 +31,7 @@ MATH_FUNCTIONS = {
     'sin', 'cos', 'tan', 'asin', 'acos', 'atan',
     'sinh', 'cosh', 'tanh',
     'exp', 'ln', 'log10', 'sqrt', 'abs',
-    'pi', 'max', 'min'
+    'pi', 'max', 'min', 'sign'
 }
 
 # Thermodynamik-Funktionen (CoolProp)
@@ -59,7 +61,15 @@ FUNCTION_MAP = {
 # Regex für Vektor-Syntax: start:step:end oder start:end
 VECTOR_PATTERN_3 = re.compile(r'^(-?\d+\.?\d*):(-?\d+\.?\d*):(-?\d+\.?\d*)$')  # start:step:end
 VECTOR_PATTERN_2 = re.compile(r'^(-?\d+\.?\d*):(-?\d+\.?\d*)$')  # start:end (step=1)
+VECTOR_PATTERN_1 = re.compile(r'^\[(-?\d+\.?\d*(?:\s*,\s*-?\d+\.?\d*)*)\]$')  # [v1, v2, ...]
 
+# Regex für DUPLICATE-Schleifen
+DUPLICATE_HEADER_PATTERN = re.compile(
+    r'^\s*DUPLICATE\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(-?\d+)\s*;\s*(-?\d+)\s*$',
+    re.IGNORECASE
+    )
+DUPLICATE_END_PATTERN = re.compile(r'^\s*END\s*$', re.IGNORECASE)
+SUBSCRIPT_PATTERN = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\[([^\]]+)\]')
 
 def parse_vector(value_str: str) -> Union[np.ndarray, None]:
     """
@@ -94,6 +104,11 @@ def parse_vector(value_str: str) -> Union[np.ndarray, None]:
         step = 1.0 if end >= start else -1.0
         n_points = int(abs(end - start)) + 1
         return np.linspace(start, end, n_points)
+    
+    match1 = VECTOR_PATTERN_1.match(value_str)
+    if match1:
+        values = [float(v.strip()) for v in match1.group(1).split(',')]
+        return np.array(values)
 
     return None
 
@@ -109,8 +124,15 @@ def is_vector_assignment(line: str, parse_units: bool = False) -> Tuple[bool, st
     Returns:
         (is_vector, var_name, vector_string, unit_string)
         unit_string ist leer wenn keine Einheit gefunden wurde
+
+    Unterstützte Formate:
+        T = 0:10:100          -> start:step:end
+        T = 0:100             -> start:end (step=1)
+        T = [20, 23, 31, 40]  -> explizite Werteliste
+        Jeweils mit optionaler Einheit, z.B.: T = [20, 23, 31] °C
+
     """
-    if '=' not in line or ':' not in line:
+    if '=' not in line or (':' not in line and '[' not in line):
         return False, '', '', ''
 
     parts = line.split('=', 1)
@@ -146,6 +168,17 @@ def is_vector_assignment(line: str, parse_units: bool = False) -> Tuple[bool, st
             unit_part = vec_unit_match2.group(3).strip()
             if parse_vector(vec_part) is not None:
                 return True, left, vec_part, unit_part
+            
+        # Auch [v1, v2, ...] Format mit Einheit
+        vec_list_unit_match = re.match(
+            r'^(\[-?\d+\.?\d*(?:\s*,\s*-?\d+\.?\d*)*\])\s*(.+)$', right)
+        
+        if vec_list_unit_match:
+            vec_part = vec_list_unit_match.group(1)
+            unit_part = vec_list_unit_match.group(2).strip()
+            if parse_vector(vec_part) is not None:
+                return True, left, vec_part, unit_part
+            
 
     return False, '', '', ''
 
@@ -407,12 +440,150 @@ def extract_variables(equation: str) -> Set[str]:
 
     return variables
 
+def resolve_subscripts(line: str) -> str:
+    """
+    Ersetzt var[literal_integer] durch var_N in einer Zeile außerhalb von DUPLICATE-Schleifen.
+
+    Ermöglicht die direkte Zuweisung oder Verwendung einzelner Vektor-Elemente:
+        'k_v[1] = 10e3'              -> 'k_v_1 = 10e3'
+        '1 / k_v[1]^2 = 1/10e3^2'   -> '1 / k_v_1^2 = 1/10e3^2'
+        'V_dot[3] = 14 m^3/h'       -> 'V_dot_3 = 14 m^3/h'
+
+    Ob das resultierende var_N dann eine Konstante oder eine Unbekannte ist, entscheidet
+    der normale Zwei-Pass-Mechanismus in parse_equations — d.h. unvollständig bestimmte
+    Vektoren (manche Elemente vorgegeben, andere unbekannt) werden automatisch korrekt
+    behandelt.
+
+    Ausdrücke mit Nicht-Zahlen im Index (z.B. var[i]) bleiben unverändert —
+    diese werden durch DUPLICATE-Schleifen behandelt.
+
+    Args:
+        line: Die zu verarbeitende Zeile
+
+    Returns:
+        Zeile mit aufgelösten Literal-Indizes
+    """
+    def replace_literal_subscript(match):
+        var_name = match.group(1)
+        index_expr = match.group(2).strip()
+        # Nur rein numerische Ausdrücke auflösen (keine Variablen wie 'i')
+        try:
+            index_val = int(eval(index_expr, {"__builtins__": {}}, {}))
+            return f"{var_name}_{index_val}"
+        except Exception:
+            return match.group(0)  # Variablen-Index (z.B. [i]): unverändert lassen
+
+    return SUBSCRIPT_PATTERN.sub(replace_literal_subscript, line)
+
+def _expand_loop_line(line: str, loop_var: str, loop_val: int) -> str:
+    """
+    Ersetzt Array-Indizes und Schleifenvariable in einer Zeile mit dem aktuellen Schleifenwert.
+
+    Index-Ausdrücke werden vollständig ausgewertet, so dass auch Verschiebungen funktionieren.
+
+    Beispiel: loop_var='i', loop_val=3
+        'C_RE[i] = (C_R[i] + C_E[i]) / 100000'  ->  'C_RE_3 = (C_R_3 + C_E_3) / 100000'
+        'x[i+1] = x[i] + dx'                     ->  'x_4 = x_3 + dx'
+        'dp[i] = C[i] * V_dot[i]^2'              ->  'dp_3 = C_3 * V_dot_3^2'
+
+    Args:
+        line: Die zu expandierende Zeile
+        loop_var: Name der Schleifenvariablen (z.B. 'i')
+        loop_val: Aktueller Wert der Schleifenvariablen
+
+    Returns:
+        Expandierte Zeile mit aufgelösten Indizes
+    """
+    def replace_subscript(match):
+        var_name = match.group(1)
+        index_expr = match.group(2)
+        # Ersetze Schleifenvariable im Index-Ausdruck und werte aus
+        try:
+            index_with_val = re.sub(
+                rf'\b{re.escape(loop_var)}\b',
+                str(loop_val),
+                index_expr
+            )
+            # Werte Index-Ausdruck aus (nur einfache Arithmetik erlaubt)
+            index_val = int(eval(index_with_val, {"__builtins__": {}}, {}))
+            return f"{var_name}_{index_val}"
+        except Exception:
+            # Ausdruck nicht auswertbar: unverändert lassen
+            return match.group(0)
+
+    # Ersetze alle var[expr] Muster (z.B. C_RE[i], x[i+1])
+    line = SUBSCRIPT_PATTERN.sub(replace_subscript, line)
+
+    # Ersetze verbleibende bare Schleifenvariable in Ausdrücken (z.B. dp[i] = i * 2)
+    line = re.sub(rf'\b{re.escape(loop_var)}\b', str(loop_val), line)
+
+    return line
+
+def expand_duplicate_loops(text: str) -> str:
+    """
+    Expandiert DUPLICATE-Schleifen in einzelne Gleichungen.
+
+    EES-Syntax:
+        DUPLICATE i = 1; 7
+            C_RE[i] = (C_R[i] + C_E[i]) / 100000
+        END
+
+    Wird expandiert zu:
+        C_RE_1 = (C_R_1 + C_E_1) / 100000
+        C_RE_2 = (C_R_2 + C_E_2) / 100000
+        ...
+
+    Schachtelung wird nicht unterstützt. Index-Ausdrücke wie [i+1] oder [i-1]
+    werden vollständig ausgewertet.
+
+    Args:
+        text: Eingabetext mit optionalen DUPLICATE-Schleifen
+
+    Returns:
+        Text mit aufgelösten DUPLICATE-Blöcken (Anzahl Zeilen kann sich ändern)
+    """
+    lines = text.split('\n')
+    result_lines = []
+    i_line = 0
+
+    while i_line < len(lines):
+        line = lines[i_line]
+        header_match = DUPLICATE_HEADER_PATTERN.match(line)
+
+        if header_match:
+            # DUPLICATE-Schleife gefunden: Kopf auslesen
+            loop_var = header_match.group(1)
+            loop_start = int(header_match.group(2))
+            loop_end = int(header_match.group(3))
+            i_line += 1
+
+            # Sammle Schleifenkörper-Zeilen bis END
+            body_lines = []
+            while i_line < len(lines):
+                body_line = lines[i_line]
+                if DUPLICATE_END_PATTERN.match(body_line):
+                    i_line += 1  # Überspringe END-Zeile
+                    break
+                body_lines.append(body_line)
+                i_line += 1
+
+            # Expandiere: für jeden Schleifenwert alle Körper-Zeilen ausgeben
+            step = 1 if loop_end >= loop_start else -1
+            for loop_val in range(loop_start, loop_end + step, step):
+                for body_line in body_lines:
+                    result_lines.append(_expand_loop_line(body_line, loop_var, loop_val))
+        else:
+            result_lines.append(line)
+            i_line += 1
+
+    return '\n'.join(result_lines)
 
 def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set[str], dict, dict, dict, dict]:
     """
     Parst den Eingabetext und extrahiert Gleichungen und Variablen.
 
     Unterstützt Einheiten-Syntax: T = 15°C, m = 10g, h = 2500kJ/kg
+    Unterstützt DUPLICATE-Schleifen: DUPLICATE i = 1; N ... END
 
     Args:
         text: Der zu parsende Text
@@ -431,6 +602,11 @@ def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set
 
     # Entferne Kommentare
     text = remove_comments(text)
+
+    # Expandiere DUPLICATE-Schleifen (vor dem Zeilenweise-Verarbeiten)
+    # Beide Texte werden expandiert damit Zeilennummern synchron bleiben
+    text = expand_duplicate_loops(text)
+    original_text = expand_duplicate_loops(original_text)    
 
     # Teile in Zeilen auf
     lines = text.split('\n')
@@ -453,9 +629,19 @@ def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set
         line = line.strip()
         if not line or '=' not in line:
             continue
+        # Einzel-Subscripts auflösen: k_v[1] -> k_v_1 (vor allen anderen Prüfungen)
+        line = resolve_subscripts(line)
         # Prüfe auf Vektor-Zuweisung (kein Konstant)
-        is_vec, var_name, _, _ = is_vector_assignment(line, parse_units=parse_units)
+        is_vec, var_name, vec_str, _ = is_vector_assignment(line, parse_units=parse_units)
         if is_vec:
+            # List-Vektoren (z.B. C_R = [1, 2, 3]) registrieren zusätzlich indizierte
+            # Konstanten (C_R_1, C_R_2, ...) damit DUPLICATE-Schleifen sie als bekannte
+            # Werte erkennen und nicht als Unbekannte behandeln
+            if vec_str.startswith('['):
+                vec_array = parse_vector(vec_str)
+                if vec_array is not None:
+                    for idx in range(1, len(vec_array) + 1):
+                        pre_constants.add(f"{var_name}_{idx}")
             continue
         parts = line.split('=', 1)
         if len(parts) != 2:
@@ -494,7 +680,7 @@ def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set
                     'pi': np.pi, 'e': np.e,
                     'sin': np.sin, 'cos': np.cos, 'tan': np.tan,
                     'sqrt': np.sqrt, 'log': np.log, 'log10': np.log10,
-                    'exp': np.exp, 'abs': abs
+                    'exp': np.exp, 'abs': abs, 'sign': np.sign
                 })
                 pre_constants.add(var_name)
             except Exception:
@@ -506,6 +692,10 @@ def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set
 
         # Hole Original-Zeile (mit Kommentaren, falls vorhanden)
         original_line = original_lines[i].strip() if i < len(original_lines) else line
+
+        # Einzel-Subscripts auflösen
+        # original_line bleibt unverändert (für Anzeige / Fehlerausgabe)
+        line = resolve_subscripts(line)
 
         # Überspringe leere Zeilen
         if not line:
@@ -522,6 +712,41 @@ def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set
             # Prüfe ob Vektor erfolgreich geparst wurde
             if vec_array is None:
                 continue
+
+            # --- List-Vektor: [v1, v2, ...] ---
+            # Kein sweep_vars-Eintrag — wird ausschließlich als indizierte Konstanten
+            # in initial_values gespeichert (var_1, var_2, ..., var_N).
+            # Der Gesamtname (z.B. k_v) taucht weder in sweep_vars noch in
+            # all_variables auf; Gleichungen referenzieren nur k_v_1, k_v_2, ...
+            if vec_str.startswith('['):
+                # Einheiten-Konvertierung pro Element (falls angegeben)
+                if vec_unit and UNITS_AVAILABLE:
+                    try:
+                        from units import UnitValue
+                        first_uv = UnitValue.from_input(vec_array[0], vec_unit)
+                        if first_uv.original_value != 0:
+                            conversion_factor = first_uv.calc_value / first_uv.original_value
+                            calc_values = vec_array * conversion_factor
+                        else:
+                            calc_values = np.array([
+                                UnitValue.from_input(v, vec_unit).calc_value for v in vec_array
+                            ])
+                        for idx, val in enumerate(calc_values, start=1):
+                            key = f"{var_name}_{idx}"
+                            initial_values[key] = float(val)
+                            if parse_units:
+                                # Jedes Element bekommt sein eigenes UnitValue für korrekte Anzeige
+                                unit_values[key] = UnitValue.from_input(
+                                    float(vec_array[idx - 1]), vec_unit
+                                )
+                    except Exception:
+                        for idx, val in enumerate(vec_array, start=1):
+                            initial_values[f"{var_name}_{idx}"] = float(val)
+                else:
+                    for idx, val in enumerate(vec_array, start=1):
+                        initial_values[f"{var_name}_{idx}"] = float(val)
+                continue
+
             # Wenn Einheit angegeben: Konvertiere zu Standard-Berechnungseinheit
             if vec_unit and UNITS_AVAILABLE:
                 try:
@@ -545,6 +770,13 @@ def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set
             else:
                 sweep_vars[var_name] = vec_array
             # Variable NICHT zu all_variables hinzufügen (wird separat behandelt)
+
+            # List-Vektoren zusätzlich als indizierte Konstanten registrieren
+            # damit DUPLICATE-Schleifen (C_R[i] -> C_R_1, C_R_2, ...) die Werte kennen
+            #if vec_str.startswith('['):
+            #    for idx, val in enumerate(sweep_vars[var_name], start=1):
+            #        initial_values[f"{var_name}_{idx}"] = float(val)
+
             continue
 
         # Behandle == als Vergleich (falls jemand das schreibt)
@@ -636,7 +868,8 @@ def parse_equations(text: str, parse_units: bool = True) -> Tuple[List[str], Set
                         'asin': _asin, 'acos': _acos, 'atan': _atan,
                         'sqrt': np.sqrt, 'log': np.log, 'log10': np.log10,
                         'exp': np.exp, 'abs': abs,
-                        'sinh': np.sinh, 'cosh': np.cosh, 'tanh': np.tanh
+                        'sinh': np.sinh, 'cosh': np.cosh, 'tanh': np.tanh,
+                        'sign': np.sign
                     })
                     if isinstance(value, (int, float)) and np.isfinite(value):
                         initial_values[var_name] = float(value)
